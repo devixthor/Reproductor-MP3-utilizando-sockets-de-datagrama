@@ -5,8 +5,9 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-import pygame
-from cliente import CARPETA_DESCARGAS, descargar_cancion_gbn, solicitar_catalogo
+import miniaudio                                                                                                                                                                                  
+import protocolo as proto                                                                                                                                                                         
+from cliente import FuenteTuberiaMP3, _hilo_receptor_gbn, solicitar_catalogo 
 
 FONDO = "#0b100f"
 PANEL = "#131b18"
@@ -19,78 +20,169 @@ VERDE_OSCURO = "#1e3022"
 
 
 class ReproductorMp3:
-    def __init__(self) -> None:
-        self.inicializado = False
+    def __init__(self, sock: socket.socket | None = None) -> None:
         self.abierto = False
         self.pausado = False
         self._volumen = 0.72
+        self._frames_reproducidos = 0
+        self._cancel_event: threading.Event | None = None
+        self._terminado_event: threading.Event | None = None
+        self._device: miniaudio.PlaybackDevice | None = None
+        self._stream = None
+        self._hilo_receptor: threading.Thread | None = None
+        self._hilo_reproductor: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._solicitud_id = 0
 
-    def reproducir(self, ruta: str) -> None:
-        try:
-            if not pygame.mixer.get_init():
-                pygame.mixer.init()
-            pygame.mixer.music.set_volume(self._volumen)
-            pygame.mixer.music.stop()
-            pygame.mixer.music.load(ruta)
-            pygame.mixer.music.play()
-            self.abierto = True
-            self.inicializado = True
-            self.pausado = False
-        except pygame.error as exc:
-            self.abierto = False
-            raise RuntimeError(f"pygame no pudo reproducir el archivo: {exc}") from exc
+    def reproducir_streaming(
+        self,
+        nombre_archivo: str,
+        bitrate_kbps: int = 128,
+        segundos_colchon: float = 2.0,
+        on_inicio=None,
+        on_error=None,
+    ) -> None:
+        with self._lock:
+            self._solicitud_id += 1
+            mi_id = self._solicitud_id
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+
+        def lanzar() -> None:
+            with self._lock:
+                if mi_id != self._solicitud_id:
+                    return
+                self._detener_interno()
+                if mi_id != self._solicitud_id:
+                    return
+
+                tam_colchon = proto.calcular_tamano_buffer(bitrate_kbps, segundos_colchon)
+                r_fd, w_fd = os.pipe()
+                cancel_event = threading.Event()
+                terminado_event = threading.Event()
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+                self._cancel_event = cancel_event
+                self._terminado_event = terminado_event
+                self._frames_reproducidos = 0
+                self.pausado = False
+
+                def contar_frames(frames: int) -> None:
+                    self._frames_reproducidos += frames
+
+                def hilo_consumidor() -> None:
+                    fuente = FuenteTuberiaMP3(r_fd, tam_colchon, cancel_event)
+                    device = None
+                    try:
+                        if not fuente.esperar_prebuffer():
+                            if not cancel_event.is_set() and on_error is not None:
+                                on_error("No se recibieron datos de audio desde el servidor.")
+                            return
+
+                        stream_base = miniaudio.stream_any(
+                            fuente,
+                            source_format=miniaudio.FileFormat.MP3,
+                        )
+                        stream = miniaudio.stream_with_callbacks(
+                            stream_base,
+                            progress_callback=contar_frames,
+                            end_callback=terminado_event.set,
+                        )
+                        next(stream)
+
+                        device = miniaudio.PlaybackDevice()
+                        device.set_master_volume(self._volumen)
+                        self._stream = stream
+                        self._device = device
+                        self.abierto = True
+                        device.start(stream)
+
+                        if on_inicio is not None:
+                            on_inicio()
+
+                        while not terminado_event.is_set() and not cancel_event.is_set():
+                            cancel_event.wait(timeout=0.05)
+                    except Exception as exc:
+                        if not cancel_event.is_set() and on_error is not None:
+                            on_error(str(exc))
+                    finally:
+                        self.abierto = False
+                        self.pausado = False
+                        if device is not None:
+                            try:
+                                device.close()
+                            except Exception:
+                                pass
+                        self._device = None
+                        self._stream = None
+                        fuente.close()
+
+                def hilo_productor() -> None:
+                    try:
+                        _hilo_receptor_gbn(sock, nombre_archivo, w_fd, cancel_event)
+                    finally:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+
+                self._hilo_receptor = threading.Thread(target=hilo_productor, daemon=True)
+                self._hilo_reproductor = threading.Thread(target=hilo_consumidor, daemon=True)
+                self._hilo_receptor.start()
+                self._hilo_reproductor.start()
+
+        threading.Thread(target=lanzar, daemon=True).start()
+
+    def _detener_interno(self) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        if self._hilo_reproductor is not None and self._hilo_reproductor.is_alive():
+            self._hilo_reproductor.join(timeout=1.0)
+        if self._hilo_receptor is not None and self._hilo_receptor.is_alive():
+            self._hilo_receptor.join(timeout=1.0)
+        self.abierto = False
+        self.pausado = False
+        self._frames_reproducidos = 0
 
     def alternar_pausa(self) -> bool:
-        if not self.abierto:
+        if not self.abierto or self._device is None or self._stream is None:
             return False
-        try:
-            if self.pausado:
-                pygame.mixer.music.unpause()
-            else:
-                pygame.mixer.music.pause()
-        except pygame.error as exc:
-            raise RuntimeError(f"pygame no pudo cambiar la reproducción: {exc}") from exc
-        self.pausado = not self.pausado
+        if self.pausado:
+            self._device.start(self._stream)
+            self.pausado = False
+        else:
+            self._device.stop()
+            self.pausado = True
         return self.pausado
 
     def detener(self) -> None:
-        if self.abierto:
-            try:
-                pygame.mixer.music.stop()
-            except pygame.error as exc:
-                raise RuntimeError(f"pygame no pudo detener la reproducción: {exc}") from exc
-            finally:
-                self.abierto = False
-                self.pausado = False
+        with self._lock:
+            self._solicitud_id += 1
+            self._detener_interno()
 
     def reproduciendo(self) -> bool:
-        return self.abierto and not self.pausado and pygame.mixer.music.get_busy()
+        return (
+            self.abierto
+            and not self.pausado
+            and self._terminado_event is not None
+            and not self._terminado_event.is_set()
+        )
 
     def posicion(self) -> int:
         if not self.abierto:
             return 0
-        return max(0, pygame.mixer.music.get_pos() // 1000)
+        return self._frames_reproducidos // 44100
 
     def buscar(self, segundos: float) -> None:
-        try:
-            pygame.mixer.music.set_pos(max(0, segundos))
-        except pygame.error as exc:
-            raise RuntimeError(f"No se pudo cambiar la posición de la canción: {exc}") from exc
+        raise RuntimeError("La búsqueda de posición no está disponible en streaming.")
 
     def volumen(self, valor: float) -> None:
         self._volumen = min(1.0, max(0.0, valor))
-        if not pygame.mixer.get_init():
-            return
-        try:
-            pygame.mixer.music.set_volume(self._volumen)
-        except pygame.error as exc:
-            raise RuntimeError(f"No se pudo cambiar el volumen: {exc}") from exc
+        if self._device is not None:
+            self._device.set_master_volume(self._volumen)
 
     def cerrar(self) -> None:
         self.detener()
-        if self.inicializado and pygame.mixer.get_init():
-            pygame.mixer.quit()
-            self.inicializado = False
 
 
 class InterfazReproductor:
@@ -651,43 +743,27 @@ class InterfazReproductor:
             return
         self._reproducir_cancion(int(seleccion[0]))
 
-    def _reproducir_cancion(self, indice: int) -> None:
-        cancion = self.catalogo[indice]
-        nombre = cancion.get("archivo")
-        if not isinstance(nombre, str) or not nombre:
-            messagebox.showerror("Catálogo inválido", "La canción no tiene un nombre de archivo válido.")
-            return
-        self.estado.set(f"Preparando «{cancion.get('titulo', nombre)}»...")
-        self.boton_play.configure(state=tk.DISABLED)
+    def _reproducir_cancion(self, indice: int) -> None:                                                                                                                                           
+        cancion = self.catalogo[indice]                                                                                                                                                           
+        nombre = cancion.get("archivo")                                                                                                                                                           
+        if not isinstance(nombre, str) or not nombre:                                                                                                                                             
+            messagebox.showerror("Catálogo inválido", "La canción no tiene un nombre de archivo válido.")                                                                                         
+            return                                                                                                                                                                                
+        self.estado.set(f"Llenando colchón de «{cancion.get('titulo', nombre)}»...")                                                                                                              
+        self.boton_play.configure(state=tk.DISABLED)                                                                                                                                              
+                                                                                                                                                                                                      
+        self.reproductor.reproducir_streaming(                                                                                                                                                    
+            nombre,                                                                                                                                                                               
+            bitrate_kbps=int(cancion.get("bitrate_kbps") or 128),                                                                                                                                 
+            segundos_colchon=2.0,                                                                                                                                                                 
+            on_inicio=lambda: self.cola.put(("stream_iniciado", cancion)),                                                                                                                        
+            on_error=lambda msg: self.cola.put(("error_descarga", msg)),                                                                                                                          
+        )                                                                                                                                                                                         
+                                                                                                                                                                                                      
+    def _reproducir_lista(self, indice: int) -> None:                                                                                                                                             
+        self._reproducir_cancion(indice)    
 
-        def tarea() -> None:
-            try:
-                ruta = os.path.join(CARPETA_DESCARGAS, nombre)
-                if not os.path.isfile(ruta):
-                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                        ruta = descargar_cancion_gbn(sock, nombre)
-                self.cola.put(("reproducir", (ruta, cancion)))
-            except OSError as exc:
-                self.cola.put(("error_descarga", str(exc)))
-
-        threading.Thread(target=tarea, daemon=True).start()
-
-    def _reproducir_lista(self, indice: int) -> None:
-        nombre = self.catalogo[indice].get("archivo")
-        ruta = os.path.join(CARPETA_DESCARGAS, nombre) if isinstance(nombre, str) else ""
-        if not ruta or not os.path.isfile(ruta):
-            self._reproducir_cancion(indice)
-            return
-        self._iniciar_pista(ruta, self.catalogo[indice])
-
-    def _iniciar_pista(self, ruta: str, cancion: dict) -> None:
-        try:
-            self.reproductor.reproducir(ruta)
-        except RuntimeError as exc:
-            self.estado.set("No se pudo iniciar el audio.")
-            self.boton_play.configure(state=tk.NORMAL)
-            messagebox.showerror("Error de reproducción", str(exc))
-            return
+    def _iniciar_pista(self, cancion: dict) -> None:
         self.cancion_actual = cancion
         self.duracion_actual = max(0, int(cancion.get("duracion_seg") or 0))
         self.titulo_actual.set(cancion.get("titulo", cancion.get("archivo", "Sin título")))
@@ -737,6 +813,9 @@ class InterfazReproductor:
             self.reproductor.detener()
         except RuntimeError as exc:
             messagebox.showerror("Error de audio", str(exc))
+
+
+        
         self.barra_progreso.set(0)
         self.tiempo_actual.set("0:00")
         self.boton_play.configure(text="▶", state=tk.NORMAL)
@@ -802,13 +881,8 @@ class InterfazReproductor:
                 self.indicador.configure(text="●  Servidor desconectado", fg="#ff7c7c")
                 self.estado.set("No se pudo conectar con el servidor.")
                 messagebox.showerror("Sin conexión", valor)
-            elif tipo == "reproducir":
-                ruta, cancion = valor
-                self.boton_play.configure(state=tk.NORMAL)
-                if ruta is None:
-                    self.estado.set("No se pudo descargar la canción.")
-                else:
-                    self._iniciar_pista(ruta, cancion)
+            elif tipo == "stream_iniciado":                                                                                                                                                       
+                self._iniciar_pista(valor)
             elif tipo == "error_descarga":
                 self.boton_play.configure(state=tk.NORMAL)
                 self.estado.set("Error al descargar la canción.")

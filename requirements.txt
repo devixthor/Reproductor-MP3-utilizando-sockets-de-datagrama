@@ -1,2 +1,2 @@
-pygame>=2.5,<3
+miniaudio>=1.73,<2
 requests>=2.31,<3

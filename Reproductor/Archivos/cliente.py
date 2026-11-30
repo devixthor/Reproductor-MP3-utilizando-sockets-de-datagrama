@@ -2,6 +2,9 @@ import json
 import os
 import random
 import socket
+import threading
+import time
+import miniaudio
 
 import protocolo as proto
 
@@ -10,6 +13,205 @@ CARPETA_DESCARGAS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "de
 SIMULAR_FALLOS_RED = False
 PROB_PERDIDA = 0.02
 PROB_CORRUPCION = 0.02
+
+
+class FuenteTuberiaMP3(miniaudio.StreamableSource):
+    def __init__(self, r_fd: int, tam_colchon: int, cancel_event: threading.Event) -> None:
+        super().__init__()
+        self.r_fd = r_fd
+        self.tam_colchon = tam_colchon
+        self.cancel_event = cancel_event
+        self._buffer = bytearray()
+        self._eof = False
+        self._cerrado = False
+        
+    def esperar_prebuffer(self) -> bool:
+        print(f"[STREAM] Colchon inicial ({self.tam_colchon} bytes)...")
+        while len(self._buffer) < self.tam_colchon and not self._eof and not self.cancel_event.is_set():
+            try:
+                bloque = os.read(self.r_fd, 4096)
+            except OSError:
+                self._eof = True
+                break
+            if not bloque:
+                self._eof = True
+                break
+            self._buffer.extend(bloque)
+        print(f"[STREAM] Pre-buffer llenado: {len(self._buffer)} bytes acumulados.")   
+        return len(self._buffer) > 0 and not self.cancel_event.is_set() 
+    
+    def read(self, num_bytes: int) -> bytes:
+        if self.cancel_event.is_set():
+            return b""
+        while len(self._buffer) < num_bytes and not self._eof:
+            try:
+                bloque = os.read(self.r_fd, max(4096, num_bytes))
+            except OSError:
+                self._eof = True
+                break
+            if not bloque:
+                self._eof = True
+                break
+            self._buffer.extend(bloque)
+
+        if not self._buffer:
+            return b""
+        salida = bytes(self._buffer[:num_bytes])
+        del self._buffer[:num_bytes]
+        return salida
+    def seek(self, offset: int, origin: miniaudio.SeekOrigin) -> bool:
+        return False
+
+    def close(self) -> None:
+        if not self._cerrado:
+            self._cerrado = True
+            try:
+                os.close(self.r_fd)
+            except OSError:
+                pass
+
+def _hilo_receptor_gbn(                                                                                                                                                         
+        sock: socket.socket,                                                                                                                                                        
+        nombre_archivo: str,                                                                                                                                                        
+        w_fd: int,                                                                                                                                                                  
+        cancel_event: threading.Event,                                                                                                                                              
+    ) -> None:                                                                                                                                                                      
+        req_pkt = proto.crear_paquete(                                                                                                                                              
+            proto.PKT_REQ_SONG,                                                                                                                                                     
+            seq_num=0,                                                                                                                                                              
+            data=nombre_archivo.encode("utf-8"),                                                                                                                                    
+        )                                                                                                                                                                           
+        sock.settimeout(0.5)
+        expected_seq_num = 0
+        ultimo_paquete = time.monotonic()
+
+        try:
+            sock.sendto(req_pkt, SERVER_ADDR)
+            while not cancel_event.is_set():
+                try:
+                    raw_bytes, addr = sock.recvfrom(proto.BUFFER_SIZE)
+                except socket.timeout:
+                    if time.monotonic() - ultimo_paquete >= 5.0:
+                        print("\n[!] Timeout: el servidor dejó de responder durante el streaming.")
+                        break
+                    continue
+                ultimo_paquete = time.monotonic()
+                if addr != SERVER_ADDR:
+                    continue
+
+                if SIMULAR_FALLOS_RED and len(raw_bytes) >= proto.HEADER_SIZE:
+                    tipo_espia = raw_bytes[0]
+                    if tipo_espia == proto.PKT_DATA:
+                        if random.random() < PROB_PERDIDA:
+                            _, _, seq_perdido, _ = proto.desempaquetar_paquete(raw_bytes)
+                            print(f"  [SIMULADOR RED] Se perdió el paquete Seq={seq_perdido}.")
+                            continue
+
+                        if random.random() < PROB_CORRUPCION:
+                            paquete_corrupto = bytearray(raw_bytes)
+                            paquete_corrupto[-1] ^= 0xFF
+                            raw_bytes = bytes(paquete_corrupto)
+
+                es_valido, pkt_type, seq_num, data = proto.desempaquetar_paquete(raw_bytes)                                                                                         
+                if not es_valido:                                                                                                                                                   
+                    if expected_seq_num > 0:                                                                                                                                        
+                        sock.sendto(proto.crear_paquete(proto.PKT_ACK, seq_num=expected_seq_num - 1), SERVER_ADDR)                                                                  
+                    continue                                                                                                                                                        
+                                                                                                                                                                                    
+                if pkt_type == proto.PKT_ERROR:                                                                                                                                     
+                    print(f"\n[!] Error del servidor: {data.decode('utf-8', errors='replace')}")                                                                                    
+                    break                                                                                                                                                           
+                                                                                                                                                                                    
+                if pkt_type == proto.PKT_DATA:                                                                                                                                      
+                    if seq_num == expected_seq_num:                                                                                                                                 
+                        try:                                                                                                                                                        
+                            os.write(w_fd, data)                                                                                                                                    
+                        except (BrokenPipeError, OSError):                                                                                                                          
+                            break                                                                                                                                                   
+                        sock.sendto(proto.crear_paquete(proto.PKT_ACK, seq_num=expected_seq_num), SERVER_ADDR)                                                                      
+                        expected_seq_num += 1                                                                                                                                       
+                    elif expected_seq_num > 0:                                                                                                                                      
+                        sock.sendto(proto.crear_paquete(proto.PKT_ACK, seq_num=expected_seq_num - 1), SERVER_ADDR)                                                                  
+                                                                                                                                                                                    
+                elif pkt_type == proto.PKT_FIN and seq_num == expected_seq_num:                                                                                                     
+                    sock.sendto(proto.crear_paquete(proto.PKT_ACK, seq_num=expected_seq_num), SERVER_ADDR)                                                                          
+                                                                                                                                                                                    
+                elif pkt_type == proto.PKT_FIN_CONFIRM and seq_num == expected_seq_num:                                                                                             
+                    print("\n[+] Streaming recibido por completo desde el servidor.")                                                                                               
+                    break                                                                                                                                                           
+        finally:                                                                                                                                                                    
+            sock.settimeout(None)                                                                                                                                                   
+            try:                                                                                                                                                                    
+                os.close(w_fd)                                                                     
+            except OSError:                                                                                                                                                         
+                pass          
+
+def _hilo_reproductor_stream(                                                                                                                                                   
+        r_fd: int,                                                                                                                                                                  
+        tam_colchon: int,                                                                                                                                                           
+        cancel_event: threading.Event,                                                                                                                                              
+    ) -> None:                                                                                                                                                                      
+        fuente = FuenteTuberiaMP3(r_fd, tam_colchon, cancel_event)                                                                                                                  
+        terminado_event = threading.Event()                                                                                                                                         
+        device = None                                                                                                                                                               
+                                                                                                                                                                                    
+        try:                                                                                                                                                                        
+            if not fuente.esperar_prebuffer():                                                                                                                                      
+                return                                                                                                                                                              
+                                                                                                                                                                                    
+            stream_base = miniaudio.stream_any(                                                                                                                                     
+                fuente,                                                                                                                                                             
+                source_format=miniaudio.FileFormat.MP3,                                                                                                                             
+            )                                                                                                                                                                       
+            stream = miniaudio.stream_with_callbacks(                                                                                                                               
+                stream_base,                                                                                                                                                        
+                end_callback=terminado_event.set,                                                                                                                                   
+            )                                                                                                                                                                       
+            next(stream)
+                                                                                                                                                                                    
+            device = miniaudio.PlaybackDevice()                                                                                                                                     
+            device.start(stream)                                                                                                                                                    
+            print("[STREAM] Reproducción iniciada en tiempo real.")                                                                                                                 
+                                                                                                                                                                                    
+            while not terminado_event.is_set() and not cancel_event.is_set():                                                                                                       
+                terminado_event.wait(timeout=0.1)                                                                                                                                   
+        finally:                                                                                                                                                                    
+            if device is not None:                                                                                                                                                  
+                device.close()                                                                                                                                                      
+            fuente.close()                                                                                                                                                          
+                                                                                                                                                                                    
+                                                                                                                                                                                    
+def reproducir_streaming_gbn(                                                                                                                                                   
+        sock: socket.socket,                                                                                                                                                        
+        nombre_archivo: str,                                                                                                                                                        
+        bitrate_kbps: int = 128,                                                                                                                                                    
+        segundos_colchon: float = 2.0,                                                                                                                                              
+    ) -> None:                                                                                                                                                                      
+        tam_colchon = proto.calcular_tamano_buffer(bitrate_kbps, segundos_colchon)                                                                                                  
+        r_fd, w_fd = os.pipe()                                                                                                                                                      
+        cancel_event = threading.Event()                                                                                                                                            
+                                                                                                                                                                                    
+        hilo_receptor = threading.Thread(                                                                                                                                           
+            target=_hilo_receptor_gbn,                                                                                                                                              
+            args=(sock, nombre_archivo, w_fd, cancel_event),                                                                                                                        
+            daemon=True,                                                                                                                                                            
+        )                                                                                                                                                                           
+        hilo_reproductor = threading.Thread(                                                                                                                                        
+            target=_hilo_reproductor_stream,                                                                                                                                        
+            args=(r_fd, tam_colchon, cancel_event),                                                                                                                                 
+            daemon=True,                                                                                                                                                            
+        )                                                                                                                                                                           
+                                                                                                                                                                                    
+        hilo_receptor.start()                                                                                                                                                       
+        hilo_reproductor.start()                                                                                                                                                    
+                                                                                                                                                                                    
+        try:                                                                                                                                                                        
+            while hilo_receptor.is_alive() or hilo_reproductor.is_alive():                                                                                                          
+                hilo_reproductor.join(timeout=0.2)                                                                                                                                  
+        except KeyboardInterrupt:                                                                                                                                                   
+            cancel_event.set()                                                                                                                                                      
+            hilo_receptor.join(timeout=1.0)                                                                                                                                         
+            hilo_reproductor.join(timeout=1.0) 
 
 
 def solicitar_catalogo(sock: socket.socket) -> list[dict]:
@@ -207,9 +409,12 @@ def iniciar_cliente() -> None:
                 print("[!] La selección no corresponde a una canción del catálogo.")
                 continue
 
-            ruta = descargar_cancion_gbn(sock, cancion["archivo"])
-            if ruta is not None:
-                reproducir_cancion(ruta)
+            reproducir_streaming_gbn(                                                                                                                                                       
+                    sock,                                                                                                                                                                       
+                    cancion["archivo"],                                                                                                                                                         
+                    bitrate_kbps=cancion.get("bitrate_kbps", 128),                                                                                                                              
+                    segundos_colchon=2.0,                                                                                                                                                       
+                ) 
 
 
 if __name__ == "__main__":
