@@ -1,13 +1,26 @@
-# Reproductor MP3 por sockets UDP
+# Reproductor MP3 por streaming sobre sockets UDP
 
-Cliente y servidor de reproducción/descarga de archivos MP3 mediante UDP, con transferencia Go-Back-N.
+Cliente y servidor de streaming de audio MP3 mediante sockets UDP, transferencia confiable Go-Back-N y comunicación por tubería (`os.pipe()`) entre dos hilos en el cliente.
 
 ## Requisitos
 
 - Windows y Python 3.10 o posterior.
-- Las dependencias declaradas en `requirements.txt`.
-- La reproducción integrada usa pygame para reproducir MP3 dentro de la aplicación y controlar reproducción, pausa y detención.
+- Las dependencias declaradas en `requirements.txt` (`miniaudio` y `requests`).
+- La reproducción en tiempo real usa `miniaudio` para decodificar fragmentos MP3 directamente desde la tubería y controlar reproducción, pausa, detención y volumen.
 - Archivos MP3 propios en la carpeta `Reproductor/Archivos/catalogo_servidor`.
+
+## Arquitectura de streaming
+
+- **Protocolo (`Reproductor/Archivos/protocolo.py`):**
+  - Datagramas UDP con cabecera binaria (`!BIIH`), verificación CRC32, `PAYLOAD_SIZE = 1024` bytes, `WINDOW_SIZE = 5` y `TIMEOUT = 0.25` s.
+  - Lectura de etiquetas ID3 y cálculo automático del `bitrate_kbps` desde la primera cabecera MPEG del MP3.
+  - Cálculo del colchón de pre-buffering (2 segundos por defecto): `((bitrate_kbps * 1000) / 8) * segundos_colchon`.
+- **Servidor (`Reproductor/Archivos/servidor.py`):**
+  - Lee los bloques MP3 bajo demanda con `f.seek()` conforme avanza la ventana Go-Back-N (sin cargar toda la canción en RAM).
+  - Maneja desconexiones abruptas (`ConnectionResetError`) e interrumpe envíos previos si el cliente solicita una nueva pista.
+- **Cliente (`Reproductor/Archivos/cliente.py` y `Reproductor/Archivos/interfaz.py`):**
+  - **Hilo 1 (Productor):** recibe datagramas `PKT_DATA` en orden con Go-Back-N, envía `PKT_ACK` y escribe los fragmentos en el extremo de escritura `w_fd` de `os.pipe()`.
+  - **Hilo 2 (Consumidor):** lee desde `r_fd` mediante `FuenteTuberiaMP3`, acumula el colchón inicial de 2 segundos para absorber pérdidas/retransmisiones y reproduce el audio en tiempo real con `miniaudio`.
 
 ## Preparar el entorno
 
@@ -26,11 +39,9 @@ En instalaciones donde el entorno virtual use la carpeta `bin` en lugar de `Scri
 
 En VS Code, selecciona como intérprete el Python dentro de `.venv` (`Scripts\python.exe` o `bin\python.exe`, según corresponda).
 
-Si usas Python de MSYS2 UCRT64 en Windows, instala pygame desde una terminal UCRT64 con `pacman -S mingw-w64-ucrt-x86_64-python-pygame` y crea el entorno virtual con `python -m venv --system-site-packages .venv`. El entorno virtual debe heredar los paquetes de MSYS2 para poder cargar pygame y sus bibliotecas SDL.
-
 ## Agregar música
 
-Coloca archivos `.mp3` en `Reproductor/Archivos/catalogo_servidor`. El servidor lee sus etiquetas ID3 para mostrar título y artista. Las carpetas del catálogo y las descargas se crean automáticamente y están excluidas de Git.
+Coloca archivos `.mp3` en `Reproductor/Archivos/catalogo_servidor`. El servidor lee sus etiquetas ID3 y bitrate para mostrar título, artista y calcular el colchón de streaming. Las carpetas del catálogo y las descargas están excluidas de Git.
 
 La descarga opcional desde Jamendo requiere un identificador de API. En PowerShell, configúralo antes de iniciar el servidor:
 
@@ -44,19 +55,19 @@ Sin esta variable, el servidor usa los archivos locales.
 
 Abre dos terminales en la carpeta principal del proyecto.
 
-Terminal 1:
+Terminal 1 (Servidor):
 
 ```powershell
-.\.venv\Scripts\python.exe .\Reproductor\Archivos\servidor.py
+.\.venv\bin\python.exe .\Reproductor\Archivos\servidor.py
 ```
 
-Terminal 2:
+Terminal 2 (Cliente con interfaz gráfica):
 
 ```powershell
-.\.venv\Scripts\python.exe .\Reproductor\Archivos\cliente.py
+.\.venv\bin\python.exe .\Reproductor\Archivos\cliente.py
 ```
 
-Si el entorno usa `bin`, reemplaza `Scripts\python.exe` por `bin\python.exe`. La interfaz organiza la biblioteca por género (ID3 o etiquetas de Jamendo), permite filtrar por título/artista y reproduce las pistas dentro de la aplicación. Incluye controles de pista anterior/siguiente, pausa, detención, búsqueda de posición, volumen y reproducción continua. El cliente guarda las descargas en `Reproductor/Archivos/descargas_cliente`.
+Si tu entorno usa `Scripts` en lugar de `bin`, reemplaza `bin\python.exe` por `Scripts\python.exe`. La interfaz organiza la biblioteca por género (ID3 o etiquetas de Jamendo), permite filtrar por título/artista y reproduce las pistas en streaming en tiempo real con controles de pista anterior/siguiente, pausa, detención, volumen y reproducción continua.
 
 ## Ejecutar en dos computadoras
 
