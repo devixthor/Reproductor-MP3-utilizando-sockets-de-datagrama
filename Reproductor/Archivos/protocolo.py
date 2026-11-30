@@ -46,7 +46,6 @@ def _decodificar_synchsafe(cuatro_bytes: bytes) -> int:
     b0, b1, b2, b3 = cuatro_bytes
     return (b0 << 21) | (b1 << 14) | (b2 << 7) | b3
 
-
 def _decodificar_texto_frame(contenido_frame: bytes) -> str:
     if not contenido_frame:
         return ""
@@ -64,6 +63,8 @@ def _decodificar_texto_frame(contenido_frame: bytes) -> str:
 
     return texto.replace('\x00', '').strip()
 
+def calcular_tamano_buffer(bitrate_kbps: int, segundos_colchon: float = 2.0) -> int:
+    return int(((bitrate_kbps * 1000) / 8) * segundos_colchon)
 
 GENEROS_ID3 = {
     0: "Blues",
@@ -155,6 +156,31 @@ def _normalizar_genero(texto: str) -> str:
             return GENEROS_ID3.get(int(codigo), resto.strip() or "Sin género")
     return texto or "Sin género"
 
+def leer_bitrate_mp3(ruta_mp3: str) -> int:
+    bitrates_mpeg1_l3 = [0, 32, 40 , 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+    bitrates_mpeg2_l3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+    
+    with open(ruta_mp3, "rb") as f:
+        cabecera = f.read(10) #Leo los primeros 4 bytes -> 32 bits (bit 15 es el biterate) en un arreglo indexado
+        if(len(cabecera) == 10 and cabecera[:3] == b'ID3'):
+            tam_tag = _decodificar_synchsafe(cabecera[6:10])
+            f.seek(10 + tam_tag)
+        else:
+            f.seek(0)
+        datos = f.read(4096)
+    
+    for i in range(len(datos) - 3):
+        b0, b1, b2 = datos[i], datos[i + 1], datos[i + 2]
+        if b0 == 0xFF and (b1 & 0xE0) == 0xE0:
+            version_id = (b1 >> 3) & 0x03
+            layer = (b1 >> 1) & 0x03
+            bitrate_idx = (b2 >> 4) & 0x0F
+            if layer == 1 and 0 < bitrate_idx < 15:
+                if version_id == 3:
+                    return bitrates_mpeg1_l3[bitrate_idx]
+                elif version_id in (0,2):
+                    return bitrates_mpeg2_l3[bitrate_idx]
+    return 128
 
 def leer_metadatos_id3(ruta_mp3: str) -> dict:
     info = {
@@ -166,7 +192,8 @@ def leer_metadatos_id3(ruta_mp3: str) -> dict:
         "album": "Desconocido",
         "genero": "Sin género",
         "duracion_seg": 0,
-        "anio": "----"
+        "anio": "----",
+        "bitrate_kbps": leer_bitrate_mp3(ruta_mp3)
     }
 
     with open(ruta_mp3, 'rb') as f:

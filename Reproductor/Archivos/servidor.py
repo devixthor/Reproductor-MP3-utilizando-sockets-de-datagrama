@@ -116,7 +116,7 @@ def obtener_menu_id3() -> list[dict]:
     except FileNotFoundError:
         metadata_catalogo = {}
     except (OSError, ValueError) as e:
-        print(f"[!] No se pudo leer la metadata de Jamendo: {e}")
+        print(f"[!] No se pudieron leer los metadatos de Jamendo: {e}")
         metadata_catalogo = {}
 
     for idx, nombre in enumerate(archivos, start=1):
@@ -133,107 +133,118 @@ def obtener_menu_id3() -> list[dict]:
 
     return catalogo
 
-def enviar_archivo_gbn(sock: socket.socket, client_addr: tuple, ruta_mp3: str):
-    chunks = []
-    with open(ruta_mp3, 'rb') as f:
-        while True:
-            bloque = f.read(proto.PAYLOAD_SIZE)
-            if not bloque:
-                break
-            chunks.append(bloque)
+def enviar_archivo_gbn(sock: socket.socket, client_addr: tuple, ruta_mp3: str):                                                                                                 
+        tam_archivo = os.path.getsize(ruta_mp3)                                                                                                                                     
+        total_paquetes = (tam_archivo + proto.PAYLOAD_SIZE - 1) // proto.PAYLOAD_SIZE                                                                                               
+        print(f"\n[GBN INICIO] Archivo: '{os.path.basename(ruta_mp3)}' ({total_paquetes} paquetes de {proto.PAYLOAD_SIZE}B)")                                                       
+        print(f"[GBN CONFIG] Tamaño de Ventana (N) = {proto.WINDOW_SIZE} | Timeout = {proto.TIMEOUT}s\n")                                                                           
+                                                                                                                                                                                    
+        base = 0                                                                                                                                                                    
+        next_seq_num = 0                                                                                                                                                            
+        retransmisiones = 0                                                                                                                                                         
+        sock.settimeout(proto.TIMEOUT)                                                                                                                                              
+                                                                                                                                                                                    
+        try:                                                                                                                                                                        
+            with open(ruta_mp3, 'rb') as f:                                                                                                                                         
+                while base < total_paquetes:                                                                                                                                        
+                    while next_seq_num < base + proto.WINDOW_SIZE and next_seq_num < total_paquetes:                                                                                
+                        f.seek(next_seq_num * proto.PAYLOAD_SIZE)                                                                                                                   
+                        datos_bloque = f.read(proto.PAYLOAD_SIZE)                                                                                                                   
+                        paquete = proto.crear_paquete(                                                                                                                              
+                            pkt_type=proto.PKT_DATA,                                                                                                                                
+                            seq_num=next_seq_num,                                                                                                                                   
+                            data=datos_bloque                                                                                                                                       
+                        )                                                                                                                                                           
+                        sock.sendto(paquete, client_addr)                                                                                                                           
+                        print(f"  [ENVÍO] Seq={next_seq_num} enviado | Ventana activa: [{base} .. {min(base + proto.WINDOW_SIZE - 1, total_paquetes - 1)}]")                        
+                        next_seq_num += 1                                                                                                                                           
+                                                                                                                                                                                    
+                    try:                                                                                                                                                            
+                        raw_bytes, addr = sock.recvfrom(proto.BUFFER_SIZE)                                                                                                          
+                        es_valido, pkt_type, ack_num, req_data = proto.desempaquetar_paquete(raw_bytes)
+                        if addr != client_addr:
+                            if es_valido and pkt_type in (proto.PKT_REQ_SONG, proto.PKT_REQ_CATALOG):
+                                print(f"\n[*] Nueva petición recibida desde {addr}. Interrumpiendo envío anterior...")
+                                return (pkt_type, addr, req_data)
+                            continue
 
-    total_paquetes = len(chunks)
-    print(f"\n[GBN INICIO] Archivo: '{os.path.basename(ruta_mp3)}' ({total_paquetes} paquetes de {proto.PAYLOAD_SIZE}B)")
-    print(f"[GBN CONFIG] Tamaño de Ventana (N) = {proto.WINDOW_SIZE} | Timeout = {proto.TIMEOUT}s\n")
-
-    base = 0          
-    next_seq_num = 0  
-    retransmisiones = 0
-    sock.settimeout(proto.TIMEOUT)
-
-    while base < total_paquetes:
-        while next_seq_num < base + proto.WINDOW_SIZE and next_seq_num < total_paquetes:
-            paquete = proto.crear_paquete(
-                pkt_type=proto.PKT_DATA,
-                seq_num=next_seq_num,
-                data=chunks[next_seq_num]
-            )
-            sock.sendto(paquete, client_addr)
-            print(f"  [ENVÍO] Seq={next_seq_num} enviado | Ventana activa: [{base} .. {min(base + proto.WINDOW_SIZE - 1, total_paquetes - 1)}]")
-            next_seq_num += 1
-
-        try:
-            raw_bytes, addr = sock.recvfrom(proto.BUFFER_SIZE)
-            if addr != client_addr:
-                continue  
-
-            es_valido, pkt_type, ack_num, _ = proto.desempaquetar_paquete(raw_bytes)
-
-            if not es_valido:
-                print("  [!] ACK corrupto recibido (Checksum inválido). Ignorando...")
-                continue
-
-            if pkt_type == proto.PKT_ACK:
-                if base <= ack_num < next_seq_num:
-                    print(f"  [ACK RECIBIDO] Confirmado hasta Seq={ack_num}. Deslizando ventana -> nueva base={ack_num + 1}")
-                    base = ack_num + 1
-                else:
-                    print(f"  [ACK DUPLICADO] Recibido ACK={ack_num} (base actual={base})")
-
-        except socket.timeout:
-            retransmisiones += 1
-            print(f"  [TIMEOUT #{retransmisiones}] Retrocediendo-N -> Retransmitiendo desde Seq={base} hasta {next_seq_num - 1}")
-            next_seq_num = base
-
-    print(f"\n[GBN FIN] Todos los {total_paquetes} paquetes fueron confirmados. Enviando trama FIN...")
-    paquete_fin = proto.crear_paquete(proto.PKT_FIN, seq_num=total_paquetes)
-    
-    confirmado = False
-    for _ in range(5):
-        sock.sendto(paquete_fin, client_addr)
-        try:
-            raw_bytes, addr = sock.recvfrom(proto.BUFFER_SIZE)
-            es_valido, pkt_type, ack_num, _ = proto.desempaquetar_paquete(raw_bytes)
-            if (
-                addr == client_addr
-                and es_valido
-                and pkt_type == proto.PKT_ACK
-                and ack_num == total_paquetes
-            ):
-                confirmacion = proto.crear_paquete(
-                    proto.PKT_FIN_CONFIRM,
-                    seq_num=total_paquetes,
-                )
-                sock.sendto(confirmacion, client_addr)
-                confirmado = True
-                print(f"[GBN COMPLETO] Transferencia exitosa. Total de eventos Timeout/Retroceder-N: {retransmisiones}\n")
-                break
-        except socket.timeout:
-            print("  [!] Reenviando paquete FIN...")
-    if not confirmado:
-        print("[!] No se confirmó el cierre de la transferencia.")
-    sock.settimeout(None)
+                            print("  [!] ACK corrupto recibido (Checksum inválido). Ignorando...")                                                                                  
+                            continue                                                                                                                                                
+                                                                                                                                                                                    
+                        if pkt_type == proto.PKT_ACK:                                                                                                                               
+                            if base <= ack_num < next_seq_num:                                                                                                                      
+                                print(f"  [ACK RECIBIDO] Confirmado hasta Seq={ack_num}. Deslizando ventana -> nueva base={ack_num + 1}")                                           
+                                base = ack_num + 1                                                                                                                                  
+                            else:                                                                                                                                                   
+                                print(f"  [ACK DUPLICADO] Recibido ACK={ack_num} (base actual={base})")                                                                             
+                                                                                                                                                                                    
+                    except socket.timeout:                                                                                                                                          
+                        retransmisiones += 1                                                                                                                                        
+                        print(f"  [TIMEOUT #{retransmisiones}] Retrocediendo-N -> Retransmitiendo desde Seq={base} hasta {next_seq_num - 1}")                                       
+                        next_seq_num = base                                                                                                                                         
+                    except ConnectionResetError:                                                                                                                                    
+                        print(f"\n[!] El cliente {client_addr} cerró la conexión durante el streaming. Abortando envío.")                                                           
+                        return                                                                                                                                                      
+                                                                                                                                                                                    
+            print(f"\n[GBN FIN] Todos los {total_paquetes} paquetes fueron confirmados. Enviando trama FIN...")                                                                     
+            paquete_fin = proto.crear_paquete(proto.PKT_FIN, seq_num=total_paquetes)                                                                                                
+                                                                                                                                                                                    
+            confirmado = False                                                                                                                                                      
+            for _ in range(5):                                                                                                                                                      
+                sock.sendto(paquete_fin, client_addr)                                                                                                                               
+                try:                                                                                                                                                                
+                    raw_bytes, addr = sock.recvfrom(proto.BUFFER_SIZE)                                                                                                              
+                    es_valido, pkt_type, ack_num, _ = proto.desempaquetar_paquete(raw_bytes)                                                                                        
+                    if (                                                                                                                                                            
+                        addr == client_addr                                                                                                                                         
+                        and es_valido                                                                                                                                               
+                        and pkt_type == proto.PKT_ACK                                                                                                                               
+                        and ack_num == total_paquetes                                                                                                                               
+                    ):                                                                                                                                                              
+                        confirmacion = proto.crear_paquete(                                                                                                                         
+                            proto.PKT_FIN_CONFIRM,                                                                                                                                  
+                            seq_num=total_paquetes,                                                                                                                                 
+                        )                                                                                                                                                           
+                        sock.sendto(confirmacion, client_addr)                                                                                                                      
+                        confirmado = True                                                                                                                                           
+                        print(f"[GBN COMPLETO] Transferencia exitosa. Total de eventos Timeout/Retroceder-N: {retransmisiones}\n")                                                  
+                        break                                                                                                                                                       
+                except socket.timeout:                                                                                                                                              
+                    print("  [!] Reenviando paquete FIN...")                                                                                                                        
+                except ConnectionResetError:                                                                                                                                        
+                    print(f"[!] El cliente {client_addr} se desconectó antes de confirmar FIN.")                                                                                    
+                    return                                                                                                                                                          
+            if not confirmado:                                                                                                                                                      
+                print("[!] No se confirmó el cierre de la transferencia.")                                                                                                          
+        finally:                                                                                                                                                                    
+            sock.settimeout(None)     
 
 def iniciar_servidor():
-    sincronizar_catalogo_jamendo(busqueda="classical", limite=10)
-    
+    sincronizar_catalogo_jamendo(busqueda="blues", limite=5)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((SERVER_IP, SERVER_PORT))
     print(f"=== SERVIDOR MP3 UDP ACTIVO EN {SERVER_IP}:{SERVER_PORT} ===")
-
+    
+    peticion_pendiente = None
     while True:
-        print("\nEsperando peticiones de clientes...")
-        raw_bytes, client_addr = sock.recvfrom(proto.BUFFER_SIZE)
-        es_valido, pkt_type, _, data = proto.desempaquetar_paquete(raw_bytes)
+        if peticion_pendiente is not None:
+            pkt_type, client_addr, data = peticion_pendiente
+            peticion_pendiente = None
+        else:
+            print("\nEsperando peticiones de clientes...")
+            try:
+                raw_bytes, client_addr = sock.recvfrom(proto.BUFFER_SIZE)
+            except ConnectionResetError:
+                continue
+            es_valido, pkt_type, _, data = proto.desempaquetar_paquete(raw_bytes)
+            if not es_valido:
+                print(f"[!] Trama corrupta desde {client_addr}. Ignorando.")
+                continue
 
-        if not es_valido:
-            print(f"[!] Trama corrupta desde {client_addr}. Ignorando.")
-            continue
         if pkt_type == proto.PKT_REQ_CATALOG:
             print(f"[*] Cliente {client_addr} solicitó el catálogo ID3.")
             catalogo = obtener_menu_id3()
             json_bytes = json.dumps(catalogo, ensure_ascii=False).encode('utf-8')
-            
             respuesta = proto.crear_paquete(proto.PKT_RES_CATALOG, seq_num=0, data=json_bytes)
             sock.sendto(respuesta, client_addr)
             print(f"[+] Catálogo enviado ({len(catalogo)} canciones encontradas).")
@@ -254,7 +265,7 @@ def iniciar_servidor():
             print(f"[*] Cliente {client_addr} solicitó descargar: '{nombre_archivo}'")
 
             if os.path.exists(ruta_mp3):
-                enviar_archivo_gbn(sock, client_addr, ruta_mp3)
+                peticion_pendiente = enviar_archivo_gbn(sock, client_addr, ruta_mp3)
             else:
                 msg_err = f"El archivo '{nombre_archivo}' no existe en el servidor.".encode('utf-8')
                 pkt_err = proto.crear_paquete(proto.PKT_ERROR, seq_num=0, data=msg_err)
