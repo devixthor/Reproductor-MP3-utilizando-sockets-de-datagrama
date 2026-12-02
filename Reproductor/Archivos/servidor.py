@@ -17,7 +17,7 @@ def sincronizar_catalogo_jamendo(busqueda: str = "rap", limite: int = 5):
         print("[*] JAMENDO_CLIENT_ID no está configurado; se usarán los MP3 locales.")
         return
 
-    print(f"[*] Consultando Jamendo API (búsqueda='{busqueda}', límite={limite})...")
+    #print(f"[*] Consultando Jamendo API (búsqueda='{busqueda}', límite={limite})...")
     url = "https://api.jamendo.com/v3.0/tracks/"
     params = {
         "client_id": JAMENDO_CLIENT_ID,
@@ -39,10 +39,10 @@ def sincronizar_catalogo_jamendo(busqueda: str = "rap", limite: int = 5):
             estado = encabezados.get("status", "desconocido")
             codigo = encabezados.get("code", "desconocido")
             detalle = encabezados.get("error_message") or encabezados.get("warnings") or "sin detalle"
-            print(
-                f"[!] Jamendo no devolvió pistas para '{busqueda}' "
-                f"(estado={estado}, código={codigo}, detalle={detalle})."
-            )
+            #print(
+              #  f"[!] Jamendo no devolvió pistas para '{busqueda}' "
+             #   f"(estado={estado}, código={codigo}, detalle={detalle})."
+            #)
             return
 
         ruta_metadata = os.path.join(CARPETA_MP3, ".jamendo_metadata.json")
@@ -247,7 +247,7 @@ def iniciar_servidor():
             json_bytes = json.dumps(catalogo, ensure_ascii=False).encode('utf-8')
             respuesta = proto.crear_paquete(proto.PKT_RES_CATALOG, seq_num=0, data=json_bytes)
             sock.sendto(respuesta, client_addr)
-            print(f"[+] Catálogo enviado ({len(catalogo)} canciones encontradas).")
+            #print(f"[+] Catálogo enviado ({len(catalogo)} canciones encontradas).")
 
         elif pkt_type == proto.PKT_REQ_SONG:
             nombre_archivo = data.decode('utf-8', errors='ignore').strip()

@@ -147,7 +147,6 @@ GENEROS_ID3 = {
     79: "Hard rock",
 }
 
-
 def _normalizar_genero(texto: str) -> str:
     texto = texto.strip()
     if texto.startswith("(") and ")" in texto:
@@ -177,8 +176,10 @@ def leer_bitrate_mp3(ruta_mp3: str) -> int:
             bitrate_idx = (b2 >> 4) & 0x0F
             if layer == 1 and 0 < bitrate_idx < 15:
                 if version_id == 3:
+                    print(f"{os.path.basename(ruta_mp3)}: {bitrates_mpeg1_l3[bitrate_idx]} kbps")
                     return bitrates_mpeg1_l3[bitrate_idx]
                 elif version_id in (0,2):
+                    print(f"{os.path.basename(ruta_mp3)}: {bitrates_mpeg1_l3[bitrate_idx]} kbps")              
                     return bitrates_mpeg2_l3[bitrate_idx]
     return 128
 

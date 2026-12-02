@@ -14,7 +14,6 @@ SIMULAR_FALLOS_RED = False
 PROB_PERDIDA = 0.02
 PROB_CORRUPCION = 0.02
 
-
 class FuenteTuberiaMP3(miniaudio.StreamableSource):
     def __init__(self, r_fd: int, tam_colchon: int, cancel_event: threading.Event) -> None:
         super().__init__()
